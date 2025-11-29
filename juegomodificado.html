@@ -1,0 +1,268 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<title>Juego Phaser - Corregido (Cambio de nivel estable)</title>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.11.0/dist/phaser.js"></script>
+<style> body { margin:0; } </style>
+</head>
+<body>
+
+<script>
+/* ---- CONFIG: escena con init para recibir level ---- */
+var config = {
+    type: Phaser.AUTO,
+    width: 800,
+    height: 600,
+    physics: {
+        default: 'arcade',
+        arcade: { gravity: { y: 300 }, debug: false }
+    },
+    scene: { key: 'MainScene', init: initScene, preload: preload, create: create, update: update }
+};
+
+var globalState = { level: 1 }; // estado persistente entre restarts
+var game = new Phaser.Game(config);
+
+/* ---- init: lee nivel pasado por restart({level:...}) ---- */
+function initScene(data) {
+    this.currentLevel = (data && data.level) ? data.level : globalState.level;
+}
+
+/* ---- preload: cargar imágenes (asegúrate estén en la misma carpeta) ---- */
+function preload() {
+    this.load.image('sky', 'sky.png');
+    this.load.image('ground', 'platform.png');
+    this.load.image('star', 'star.png');
+    this.load.image('bomb', 'bomb.png');
+    // .png con 5 frames, mantener altura original (48) para no recortar
+    this.load.spritesheet('dude', 'dude.png', { frameWidth: 32, frameHeight: 48 });
+}
+
+/* ---- create: construir escena (limpia y segura para restart) ---- */
+function create() {
+    // reanudar física si quedó pausada
+    if (this.physics && this.physics.world) this.physics.resume();
+
+    // limpiar objetos previos si existen (defensivo en restarts)
+    try { if (this.platforms && this.platforms.destroy) this.platforms.destroy(true); } catch(e){}
+    try { if (this.stars && this.stars.destroy) this.stars.destroy(true); } catch(e){}
+    try { if (this.bombs && this.bombs.destroy) this.bombs.destroy(true); } catch(e){}
+    try { if (this.player && this.player.destroy) this.player.destroy(); } catch(e){}
+    try { if (this.player2 && this.player2.destroy) this.player2.destroy(); } catch(e){}
+    try { if (this.levelButton && this.levelButton.destroy) this.levelButton.destroy(); } catch(e){}
+    try { if (this.messageText && this.messageText.destroy) this.messageText.destroy(); } catch(e){}
+
+    // estado local
+    this.score = 0;
+    this.lives = 3;
+    this.gameOver = false;
+    this.victory = false;
+
+    // fondo sky (si la imagen no existe, se verá color por defecto)
+    var bg = this.add.image(400, 300, 'sky');
+    // asegurar que cubra el canvas en caso de que sky tenga otro tamaño
+    bg.setDisplaySize(800, 600);
+
+    // plataformas
+    this.platforms = this.physics.add.staticGroup();
+    this.platforms.create(400, 568, 'ground').setScale(2).refreshBody();
+    this.platforms.create(600, 400, 'ground');
+    this.platforms.create(50, 250, 'ground');
+    this.platforms.create(750, 220, 'ground');
+
+    // jugador 1
+    this.player = this.physics.add.sprite(100, 450, 'dude');
+    this.player.setBounce(0.2);
+    this.player.setCollideWorldBounds(true);
+
+    // jugador 2 solo en nivel 2
+    if (this.currentLevel === 2) {
+        this.player2 = this.physics.add.sprite(700, 450, 'dude');
+        this.player2.setBounce(0.2);
+        this.player2.setCollideWorldBounds(true);
+    } else {
+        this.player2 = null;
+    }
+
+    // ---- Animaciones acordes a tu sprite de 5 frames:
+    // 0,1 = izquierda ; 2 = frente/turn ; 3,4 = derecha
+    this.anims.create({
+        key: 'left',
+        frames: [{ key: 'dude', frame: 0 }, { key: 'dude', frame: 1 }],
+        frameRate: 8,
+        repeat: -1
+    });
+    this.anims.create({
+        key: 'turn',
+        frames: [{ key: 'dude', frame: 2 }],
+        frameRate: 20
+    });
+    this.anims.create({
+        key: 'right',
+        frames: [{ key: 'dude', frame: 3 }, { key: 'dude', frame: 4 }],
+        frameRate: 8,
+        repeat: -1
+    });
+
+    // controles
+    this.cursors = this.input.keyboard.createCursorKeys();
+    this.keys2 = this.input.keyboard.addKeys('A,D,W');
+
+    // estrellas
+    this.stars = this.physics.add.group({
+        key: 'star',
+        repeat: 11,
+        setXY: { x: 12, y: 0, stepX: 70 }
+    });
+    this.stars.children.iterate(function(child){
+        child.setBounceY(Phaser.Math.FloatBetween(0.4, 0.8));
+    });
+
+    // bombas
+    this.bombs = this.physics.add.group();
+
+    // textos UI (se actualizan más abajo)
+    this.scoreText = this.add.text(16, 16, 'Puntos: 0', { fontSize: '24px', fill: '#000' });
+    this.livesText = this.add.text(16, 44, 'Vidas: 3', { fontSize: '24px', fill: '#000' });
+    this.levelText = this.add.text(16, 72, 'Nivel: ' + this.currentLevel, { fontSize: '20px', fill: '#000' });
+    this.messageText = this.add.text(400, 300, '', { fontSize: '48px', fill: '#000' }).setOrigin(0.5);
+
+    // botón para cambiar nivel (limpio y seguro)
+    var sceneRef = this;
+    this.levelButton = this.add.text(600, 16, 'CAMBIAR NIVEL', { fontSize: '20px', fill: '#fff', backgroundColor: '#000' })
+        .setPadding(6)
+        .setInteractive();
+    this.levelButton.on('pointerdown', function() {
+        // alternar en el estado global y reiniciar pasando el nuevo level
+        globalState.level = (globalState.level === 1) ? 2 : 1;
+        sceneRef.scene.restart({ level: globalState.level });
+    });
+
+    // colisiones y overlaps
+    this.physics.add.collider(this.player, this.platforms);
+    if (this.player2) this.physics.add.collider(this.player2, this.platforms);
+
+    this.physics.add.collider(this.stars, this.platforms);
+    this.physics.add.collider(this.bombs, this.platforms);
+
+    this.physics.add.overlap(this.player, this.stars, collectStar, null, this);
+    this.physics.add.collider(this.player, this.bombs, hitBomb, null, this);
+
+    if (this.player2) {
+        this.physics.add.overlap(this.player2, this.stars, collectStar, null, this);
+        this.physics.add.collider(this.player2, this.bombs, hitBomb, null, this);
+    }
+
+    // Si estamos en nivel 2: generar algunas bombas iniciales
+    if (this.currentLevel === 2) {
+        for (var i = 0; i < 3; i++) {
+            createBomb.call(this, 150);
+        }
+    }
+}
+
+/* ---- update: controles por jugador ---- */
+function update() {
+    if (this.gameOver || this.victory) return;
+
+    // jugador 1
+    if (this.cursors.left.isDown) {
+        this.player.setVelocityX(-160);
+        this.player.anims.play('left', true);
+    } else if (this.cursors.right.isDown) {
+        this.player.setVelocityX(160);
+        this.player.anims.play('right', true);
+    } else {
+        this.player.setVelocityX(0);
+        this.player.anims.play('turn');
+    }
+    if (this.cursors.up.isDown && this.player.body.touching.down) {
+        this.player.setVelocityY(-330);
+    }
+
+    // jugador 2 (solo en nivel 2)
+    if (this.currentLevel === 2 && this.player2) {
+        if (this.keys2.A.isDown) {
+            this.player2.setVelocityX(-160);
+            this.player2.anims.play('left', true);
+        } else if (this.keys2.D.isDown) {
+            this.player2.setVelocityX(160);
+            this.player2.anims.play('right', true);
+        } else {
+            this.player2.setVelocityX(0);
+            this.player2.anims.play('turn');
+        }
+        if (this.keys2.W.isDown && this.player2.body.touching.down) {
+            this.player2.setVelocityY(-330);
+        }
+    }
+}
+
+/* ---- collectStar: sumar puntos y chequear victoria ---- */
+function collectStar(playerWho, star) {
+    star.disableBody(true, true);
+    this.score += 10;
+    this.scoreText.setText('Puntos: ' + this.score);
+
+    // Si ya no quedan estrellas las reactivamos
+    if (this.stars.countActive(true) === 0) {
+        this.stars.children.iterate(function(child) {
+            child.enableBody(true, child.x, 0, true, true);
+        });
+        // en nivel 2 generamos una bomba extra al reponer
+        if (this.currentLevel === 2) createBomb.call(this, 120);
+    }
+
+    // ejemplo de victoria: 120 puntos
+    if (this.score >= 120) {
+        this.victory = true;
+        this.messageText.setText('¡HAS GANADO!');
+        this.physics.pause();
+    }
+}
+
+/* ---- hitBomb: restar vida, respawn y gameover ---- */
+function hitBomb(playerWho, bomb) {
+    this.lives = (this.lives || 3) - 1;
+    this.livesText.setText('Vidas: ' + this.lives);
+
+    // respawnear solo al jugador afectado
+    try { playerWho.setPosition(100, 450); } catch(e){}
+
+    // en nivel2 crear bomba extra cuando golpean
+    if (this.currentLevel === 2) {
+        createBomb.call(this, 100);
+    }
+
+    if (this.lives <= 0) {
+        this.physics.pause();
+        this.gameOver = true;
+        try { playerWho.setTint(0xff0000); } catch(e){}
+        this.messageText.setText('GAME OVER');
+    }
+}
+
+/* ---- createBomb helper ---- */
+function createBomb(speed) {
+    speed = speed || 200;
+    var x = Phaser.Math.Between(16, 784);
+    var bomb = this.bombs.create(x, 16, 'bomb');
+    bomb.setBounce(1);
+    bomb.setCollideWorldBounds(true);
+    bomb.setVelocity(Phaser.Math.Between(-speed, speed), 20);
+    bomb.allowGravity = false;
+}
+</script>
+
+
+
+</body>
+</html>
+
+
+
+
+
+
